@@ -39,6 +39,8 @@ import (
 	"github.com/sourcegraph/zoekt/gitindex"
 )
 
+type ListProjectsFn func() ([]*gitlab.Project, error)
+
 func main() {
 	dest := flag.String("dest", "", "destination directory")
 	gitlabURL := flag.String("url", "https://gitlab.com/api/v4/", "Gitlab URL. If not set https://gitlab.com/api/v4/ will be used")
@@ -52,6 +54,7 @@ func main() {
 	namePattern := flag.String("name", "", "only clone repos whose name matches the given regexp.")
 	excludePattern := flag.String("exclude", "", "don't mirror repos whose names match this regexp.")
 	lastActivityAfter := flag.String("last_activity_after", "", "only mirror repos that have been active since this date (format: 2006-01-02).")
+	groupId := flag.String("group_id", "", "only include repos nested (recursively) under this GitLab group ID")
 	noArchived := flag.Bool("no_archived", false, "mirror only projects that are not archived")
 
 	flag.Parse()
@@ -83,57 +86,116 @@ func main() {
 		log.Fatal(err)
 	}
 
-	opt := &gitlab.ListProjectsOptions{
-		ListOptions: gitlab.ListOptions{
-			PerPage: 100,
-		},
-		Sort:       gitlab.Ptr("asc"),
-		OrderBy:    gitlab.Ptr("id"),
-		Membership: isMember,
-	}
-	if *isPublic {
-		opt.Visibility = gitlab.Ptr(gitlab.PublicVisibility)
-	}
+	var listProjects ListProjectsFn
 
-	if *lastActivityAfter != "" {
-		targetDate, err := time.Parse("2006-01-02", *lastActivityAfter)
-		if err != nil {
-			log.Fatal(err)
+	if *groupId != "" {
+		// Group-specific project listing with recursive subgroup support
+		opt := &gitlab.ListGroupProjectsOptions{
+			ListOptions: gitlab.ListOptions{
+				PerPage: 100,
+			},
+			IncludeSubGroups: gitlab.Ptr(true),
 		}
-		opt.LastActivityAfter = gitlab.Ptr(targetDate)
-	}
+		if *isPublic {
+			opt.Visibility = gitlab.Ptr(gitlab.PublicVisibility)
+		}
+		if *noArchived {
+			opt.Archived = gitlab.Ptr(false)
+		}
+		// Note: lastActivityAfter is not supported by ListGroupProjectsOptions
+		// Note: membership and excludeUserRepos are ignored when using group_id
 
-	if *noArchived {
-		opt.Archived = gitlab.Ptr(false)
-	}
-
-	var gitlabProjects []*gitlab.Project
-	for {
-		projects, _, err := client.Projects.ListProjects(opt)
-		if err != nil {
-			log.Fatal(err)
+		if *lastActivityAfter != "" {
+			log.Printf("Warning: --last_activity_after is not supported when using --group_id")
+		}
+		if *isMember {
+			log.Printf("Warning: --membership is ignored when using --group_id")
+		}
+		if *excludeUserRepos {
+			log.Printf("Warning: --exclude_user is ignored when using --group_id")
 		}
 
-		for _, project := range projects {
+		listProjects = func() ([]*gitlab.Project, error) {
+			var allProjects []*gitlab.Project
+			for {
+				projects, resp, err := client.Groups.ListGroupProjects(*groupId, opt)
+				if err != nil {
+					return nil, err
+				}
 
-			// Skip projects without a default branch - these should be projects
-			// where the repository isn't enabled
-			if project.DefaultBranch == "" {
-				continue
+				// Filter out projects without default branch
+				for _, project := range projects {
+					if project.DefaultBranch == "" {
+						continue
+					}
+					allProjects = append(allProjects, project)
+				}
+
+				if resp.NextPage == 0 {
+					break
+				}
+				opt.Page = resp.NextPage
 			}
-			if *excludeUserRepos && project.Namespace.Kind == "user" {
-				continue
+			return allProjects, nil
+		}
+	} else {
+		// Standard all-projects listing
+		opt := &gitlab.ListProjectsOptions{
+			ListOptions: gitlab.ListOptions{
+				PerPage: 100,
+			},
+			Sort:       gitlab.Ptr("asc"),
+			OrderBy:    gitlab.Ptr("id"),
+			Membership: isMember,
+		}
+		if *isPublic {
+			opt.Visibility = gitlab.Ptr(gitlab.PublicVisibility)
+		}
+		if *lastActivityAfter != "" {
+			targetDate, err := time.Parse("2006-01-02", *lastActivityAfter)
+			if err != nil {
+				log.Fatal(err)
 			}
-
-			gitlabProjects = append(gitlabProjects, project)
+			opt.LastActivityAfter = gitlab.Ptr(targetDate)
+		}
+		if *noArchived {
+			opt.Archived = gitlab.Ptr(false)
 		}
 
-		if len(projects) == 0 {
-			break
-		}
+		listProjects = func() ([]*gitlab.Project, error) {
+			var allProjects []*gitlab.Project
+			for {
+				projects, _, err := client.Projects.ListProjects(opt)
+				if err != nil {
+					return nil, err
+				}
 
-		opt.IDAfter = &projects[len(projects)-1].ID
+				for _, project := range projects {
+					if project.DefaultBranch == "" {
+						continue
+					}
+					if *excludeUserRepos && project.Namespace.Kind == "user" {
+						continue
+					}
+					allProjects = append(allProjects, project)
+				}
+
+				if len(projects) == 0 {
+					break
+				}
+
+				opt.IDAfter = &projects[len(projects)-1].ID
+			}
+			return allProjects, nil
+		}
 	}
+
+	gitlabProjects, err := listProjects()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	log.Printf("Found %d projects to mirror", len(gitlabProjects))
 
 	filter, err := gitindex.NewFilter(*namePattern, *excludePattern)
 	if err != nil {
