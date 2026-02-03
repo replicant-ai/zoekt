@@ -58,6 +58,7 @@ import (
 	"github.com/sourcegraph/zoekt/internal/profiler"
 	"github.com/sourcegraph/zoekt/internal/trace"
 	"github.com/sourcegraph/zoekt/internal/tracer"
+	"github.com/sourcegraph/zoekt/mcp"
 	"github.com/sourcegraph/zoekt/query"
 	"github.com/sourcegraph/zoekt/search"
 	"github.com/sourcegraph/zoekt/web"
@@ -146,6 +147,7 @@ func main() {
 	templateDir := flag.String("template_dir", "", "set directory from which to load custom .html.tpl template files")
 	dumpTemplates := flag.Bool("dump_templates", false, "dump templates into --template_dir and exit.")
 	corsOrigin := flag.String("cors_origin", "", "allow requests from this origin. If empty, no CORS headers are set.")
+	mcpPath := flag.String("mcp_path", "", "enable MCP server at this HTTP path (e.g., /mcp/sse). If empty, MCP is disabled.")
 	version := flag.Bool("version", false, "Print version number")
 
 	flag.Parse()
@@ -252,6 +254,10 @@ func main() {
 
 	debugserver.AddHandlers(serveMux, *enablePprof)
 
+	if *mcpPath != "" {
+		addMCPHandler(serveMux, searcher, *mcpPath)
+	}
+
 	if *enableIndexserverProxy {
 		socket := filepath.Join(*indexDir, "indexserver.sock")
 		sglog.Scoped("server").Info("adding reverse proxy", sglog.String("socket", socket))
@@ -326,6 +332,15 @@ func main() {
 			log.Fatalf("http.Server.Shutdown: %v", err)
 		}
 	}
+}
+
+// addMCPHandler adds a Model Context Protocol (MCP) server handler to "mux"
+// at the specified path. MCP enables AI assistants to query and explore the
+// indexed codebase.
+func addMCPHandler(mux *http.ServeMux, searcher zoekt.Searcher, path string) {
+	mcpServer := mcp.NewServer(searcher)
+	sglog.Scoped("server").Info("adding MCP server", sglog.String("path", path))
+	mux.Handle(path, mcpServer)
 }
 
 // addProxyHandler adds a handler to "mux" that proxies all requests with base
