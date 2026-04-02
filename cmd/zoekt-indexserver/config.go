@@ -47,6 +47,7 @@ type ConfigEntry struct {
 	Name                   string
 	Exclude                string
 	GitLabURL              string
+	GitLabGroupID          string
 	OnlyPublic             bool
 	GerritApiURL           string
 	Topics                 []string
@@ -253,6 +254,9 @@ func executeMirror(cfg []ConfigEntry, repoDir string, pendingRepos chan<- string
 		} else if c.GitLabURL != "" {
 			cmd = exec.Command("zoekt-mirror-gitlab",
 				"-dest", repoDir, "-url", c.GitLabURL)
+			if c.GitLabGroupID != "" {
+				cmd.Args = append(cmd.Args, "-group_id", c.GitLabGroupID)
+			}
 			if c.Name != "" {
 				cmd.Args = append(cmd.Args, "-name", c.Name)
 			}
